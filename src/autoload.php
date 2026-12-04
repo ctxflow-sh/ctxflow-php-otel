@@ -1,0 +1,231 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Ctxflow\Otel;
+
+use Ctxflow\Semconv\Semconv;
+use OpenTelemetry\API\Globals;
+use OpenTelemetry\API\Trace\SpanKind;
+use OpenTelemetry\API\Trace\StatusCode;
+
+/**
+ * Run `$block` with the identity in the baggage: every span started inside carries it.
+ * Returns what `$block` returns and restores the context on exit.
+ *
+ * @template T
+ * @param callable(): T $block
+ * @return T
+ */
+function conversation(
+    callable $block,
+    string $conversationId,
+    ?string $userId = null,
+    ?string $sessionId = null,
+    mixed $turn = null,
+    ?string $title = null,
+): mixed {
+    $scope = Conversation::start($conversationId, $userId, $sessionId, $turn, $title);
+    try {
+        return $block();
+    } finally {
+        $scope->detach();
+    }
+}
+
+/**
+ * The C7 attributes of a record read (see `DataRead::attributes()`), for a span you write yourself.
+ *
+ * @return array<non-empty-string, string|int|bool|list<string>>
+ */
+function dataRead(
+    mixed $kind,
+    mixed $source,
+    mixed $ids,
+    mixed $versions = null,
+    mixed $status = null,
+    mixed $rowCount = null,
+    mixed $truncated = null,
+    mixed $title = null,
+): array {
+    return DataRead::attributes($kind, $source, $ids, $versions, $status, $rowCount, $truncated, $title);
+}
+
+/** Write the C7 attributes of a record read on the current span: call it inside the tool (see `DataRead::declare()`). */
+function declareDataRead(
+    mixed $kind,
+    mixed $source,
+    mixed $ids,
+    mixed $versions = null,
+    mixed $status = null,
+    mixed $rowCount = null,
+    mixed $truncated = null,
+    mixed $title = null,
+): void {
+    DataRead::declare($kind, $source, $ids, $versions, $status, $rowCount, $truncated, $title);
+}
+
+/**
+ * The C7 attribute of a declared operation (see `DataOperation::attributes()`), for a span you write yourself.
+ *
+ * @return array<non-empty-string, string>
+ */
+function dataOperation(mixed $operation): array
+{
+    return DataOperation::attributes($operation);
+}
+
+/** Write the declared operation on the current span: call it inside the tool or the call (see `DataOperation::declare()`). */
+function declareDataOperation(mixed $operation): void
+{
+    DataOperation::declare($operation);
+}
+
+/**
+ * The C7 attributes of a record write (see `DataWrite::attributes()`), for a span you write yourself.
+ *
+ * @return array<non-empty-string, string|list<string>>
+ */
+function dataWrite(mixed $source, mixed $ids, mixed $versions = null): array
+{
+    return DataWrite::attributes($source, $ids, $versions);
+}
+
+/**
+ * Run `$block` inside a `data.write` span with the ids and new versions of the records it wrote (see `DataWrite::span()`).
+ *
+ * @template T
+ * @param callable(): T $block
+ * @return T
+ */
+function dataWriteSpan(callable $block, mixed $source, mixed $ids, mixed $versions = null): mixed
+{
+    return DataWrite::span($block, $source, $ids, $versions);
+}
+
+/**
+ * Run `$block` as one agent turn: an `invoke_agent <agent>` span (GenAI semconv) that is current while
+ * the block runs, so the LLM calls inside nest under it. The core makes the turn of the conversation
+ * from this span. An exception is recorded (ERROR status, `error.type`) and rethrown unchanged.
+ *
+ * @template T
+ * @param callable(): T $block
+ * @return T
+ */
+function agentTurn(callable $block, string $agent): mixed
+{
+    $span = Globals::tracerProvider()->getTracer(Ctxflow::DISTRO_NAME)
+        ->spanBuilder("invoke_agent $agent")
+        ->setSpanKind(SpanKind::KIND_INTERNAL)
+        ->setAttribute(Semconv::GEN_AI_OPERATION, Semconv::OPERATION_INVOKE_AGENT)
+        ->setAttribute('gen_ai.agent.name', $agent)
+        ->startSpan();
+    $scope = $span->activate();
+    try {
+        return $block();
+    } catch (\Throwable $e) {
+        $span->setAttribute('error.type', $e::class);
+        $span->recordException($e);
+        $span->setStatus(StatusCode::STATUS_ERROR, $e->getMessage());
+        throw $e;
+    } finally {
+        $scope->detach();
+        $span->end();
+    }
+}
+
+/**
+ * Run `$block` with the pipeline in the baggage: every span started inside carries it. Returns what
+ * `$block` returns and restores the context on exit (see `Pipeline::start()`).
+ *
+ * @template T
+ * @param callable(): T $block
+ * @return T
+ */
+function pipeline(callable $block, string $pipelineId, ?string $name = null, ?string $parent = null): mixed
+{
+    $scope = Pipeline::start($pipelineId, $name, $parent);
+    try {
+        return $block();
+    } finally {
+        $scope->detach();
+    }
+}
+
+/**
+ * Run `$block(Step $s)` as the step `$name`: a span `step <name>` with the inputs, current while the block
+ * runs. The outputs declared with `$s->output()` go on it when the block ends. An exception marks the span as
+ * an error (the message is the description), is recorded and rethrown (see `Step::start()`).
+ *
+ * @template T
+ * @param callable(Step): T $block
+ * @param iterable<mixed> $inputs
+ * @return T
+ */
+function step(callable $block, string $name, iterable $inputs = [], ?int $attempt = null): mixed
+{
+    $step = Step::start($name, $inputs, $attempt);
+    try {
+        return $block($step);
+    } catch (\Throwable $e) {
+        $step->end($e);
+        throw $e;
+    } finally {
+        $step->end();
+    }
+}
+
+/** An artifact of a step: its kind, id and optional hash (see `Artifact`). */
+function artifact(string $kind, string|int $id, ?string $hash = null): Artifact
+{
+    return new Artifact($kind, $id, $hash);
+}
+
+/** Unicode NFC, white space runs as one space, trimmed (see `Hash::normalizeText()`). */
+function normalizeText(string $text): string
+{
+    return Hash::normalizeText($text);
+}
+
+/** sha256 (hex) of the normalized text, null if nothing is left (see `Hash::textHash()`). */
+function textHash(string $text): ?string
+{
+    return Hash::textHash($text);
+}
+
+/** The hash of a text for the data and action hashes (see `Hash::contentHash()`). */
+function contentHash(string $text): ?string
+{
+    return Hash::contentHash($text);
+}
+
+/** A chunk id as the store holds it: a string or an integer, else `''` (see `Hash::asId()`). */
+function asId(mixed $value): string
+{
+    return Hash::asId($value);
+}
+
+/** `ctxflow.source_hash` of a document: sha256 (hex) of its bytes (see `Hash::sourceHash()`). */
+function sourceHash(string $data): string
+{
+    return Hash::sourceHash($data);
+}
+
+/** Deterministic chunk id (C2) of the coordinates of a chunk (see `Hash::chunkId()`). */
+function chunkId(string $sourceId, string $sourceVersion, string $chunkerVersion, string|int $ordinal): string
+{
+    return Hash::chunkId($sourceId, $sourceVersion, $chunkerVersion, $ordinal);
+}
+
+/**
+ * The text hash of each chunk text, `''` where there is none (see `Hash::chunkTextHashes()`).
+ *
+ * @param iterable<string|null> $texts
+ * @return list<string>
+ */
+function chunkTextHashes(iterable $texts): array
+{
+    return Hash::chunkTextHashes($texts);
+}
+
+Ctxflow::bootstrap();
